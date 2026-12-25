@@ -163,13 +163,13 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     testImplementation(kotlin("test-junit"))
-    testImplementation("org.mockito:mockito-core:5.24.0")
+    testImplementation("org.mockito:mockito-core:5.25.0")
 
     // Robolectric provides real implementations of the Android framework
     // classes (Rect, Point, ArrayMap) that the stub android.jar throws on.
     // It is JUnit 4 based, so the vintage engine runs it on the JUnit
     // Platform alongside the JUnit 5 tests.
-    testImplementation("org.robolectric:robolectric:4.17")
+    testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("junit:junit:4.13.2")
     testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.2.0-M1")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.2.0-M1")
