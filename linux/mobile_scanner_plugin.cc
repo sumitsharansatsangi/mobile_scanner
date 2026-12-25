@@ -8,7 +8,13 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include "../src/ms_frame_crop.h"
 #include "../src/ms_zxing.h"
 
 typedef struct _CameraTexture CameraTexture;
@@ -71,6 +77,13 @@ struct _MobileScannerPlugin {
   gint active;
   gint frames_seen;
   uint64_t format_mask;
+  // Zoom, torch and scan window, written by the method handler and read by the
+  // capture thread. The window and zoom share one mutex so they stay consistent.
+  GMutex state_mutex;
+  gdouble zoom;
+  gboolean has_window;
+  gdouble window[4];  // left, top, right, bottom as fractions of the frame.
+  gint torch_on;
 };
 G_DEFINE_TYPE(MobileScannerPlugin, mobile_scanner_plugin, G_TYPE_OBJECT)
 
@@ -113,14 +126,30 @@ static GstFlowReturn on_frame(GstAppSink* sink, gpointer data) {
   if (!gst_video_info_from_caps(&info, caps) || !gst_buffer_map(gst_buffer, &map, GST_MAP_READ)) {
     gst_sample_unref(sample); return GST_FLOW_OK;
   }
-  const uint32_t width = GST_VIDEO_INFO_WIDTH(&info), height = GST_VIDEO_INFO_HEIGHT(&info);
+  const uint32_t source_width = GST_VIDEO_INFO_WIDTH(&info), source_height = GST_VIDEO_INFO_HEIGHT(&info);
   const int stride = GST_VIDEO_INFO_PLANE_STRIDE(&info, 0);
-  std::vector<uint8_t> frame(static_cast<size_t>(width) * height * 4);
-  for (uint32_t y = 0; y < height; ++y)
-    std::memcpy(frame.data() + static_cast<size_t>(y) * width * 4,
-                map.data + static_cast<size_t>(y) * stride, width * 4);
+  std::vector<uint8_t> full(static_cast<size_t>(source_width) * source_height * 4);
+  for (uint32_t y = 0; y < source_height; ++y)
+    std::memcpy(full.data() + static_cast<size_t>(y) * source_width * 4,
+                map.data + static_cast<size_t>(y) * stride, source_width * 4);
   gst_buffer_unmap(gst_buffer, &map);
   gst_sample_unref(sample);
+
+  // Zoom and scan window as last set by the method handler.
+  g_mutex_lock(&self->state_mutex);
+  const double zoom = self->zoom;
+  const bool has_window = self->has_window;
+  double window[4] = {0, 0, 1, 1};
+  if (has_window) std::copy(self->window, self->window + 4, window);
+  g_mutex_unlock(&self->state_mutex);
+
+  // Digital zoom: the preview and the decoder both use the centred crop.
+  const ms_frame::Rect zoom_rect = ms_frame::ZoomRect(source_width, source_height, zoom);
+  const bool zoomed = zoom_rect.width != source_width || zoom_rect.height != source_height;
+  std::vector<uint8_t> frame = zoomed ? ms_frame::CopyRect(full.data(), source_width, zoom_rect)
+                                      : std::move(full);
+  const uint32_t width = zoom_rect.width, height = zoom_rect.height;
+
   if (self->texture) {
     std::lock_guard<std::mutex> lock(*self->texture->mutex);
     *self->texture->pixels = frame; self->texture->width = width; self->texture->height = height;
@@ -135,6 +164,10 @@ static GstFlowReturn on_frame(GstAppSink* sink, gpointer data) {
     params.row_stride = width * 4; params.pixel_format = MS_ZXING_PIXEL_RGBA;
     params.format_mask = self->format_mask; params.try_harder = 0;
     params.max_symbols = 10;
+    int32_t crop[4];
+    ms_frame::ScanWindowCrop(has_window ? window : nullptr, width, height, crop);
+    params.crop_left = crop[0]; params.crop_top = crop[1];
+    params.crop_width = crop[2]; params.crop_height = crop[3];
     auto* result = ms_zxing_decode_sized_v2(&params, frame.size());
     if (result && result->count > 0) {
       FlValue* list = fl_value_new_list();
@@ -176,6 +209,75 @@ static GstFlowReturn on_frame(GstAppSink* sink, gpointer data) {
     if (result) ms_zxing_free_results(result);
   }
   return GST_FLOW_OK;
+}
+
+// Sends {name, data} on the event channel. Runs on the platform thread.
+static void send_event(MobileScannerPlugin* self, const char* name, FlValue* data) {
+  if (!self->events) { fl_value_unref(data); return; }
+  FlValue* event = fl_value_new_map();
+  fl_value_set_string_take(event, "name", fl_value_new_string(name));
+  fl_value_set_string_take(event, "data", data);
+  fl_event_channel_send(self->events, event, nullptr, nullptr);
+  fl_value_unref(event);
+}
+
+static void set_zoom(MobileScannerPlugin* self, double zoom) {
+  zoom = std::clamp(zoom, 0.0, 1.0);
+  g_mutex_lock(&self->state_mutex);
+  self->zoom = zoom;
+  g_mutex_unlock(&self->state_mutex);
+  send_event(self, "zoomScaleState", fl_value_new_float(zoom));
+}
+
+// Video devices are opened read-write for control requests. GStreamer's
+// v4l2src opens the same node for streaming, which V4L2 allows.
+static const char kVideoDevice[] = "/dev/video0";
+
+static bool v4l2_control_exists(int fd, uint32_t id) {
+  struct v4l2_queryctrl query {};
+  query.id = id;
+  return ioctl(fd, VIDIOC_QUERYCTRL, &query) == 0 &&
+         !(query.flags & V4L2_CTRL_FLAG_DISABLED);
+}
+
+static bool v4l2_set_control(int fd, uint32_t id, int32_t value) {
+  struct v4l2_control control {};
+  control.id = id;
+  control.value = value;
+  return ioctl(fd, VIDIOC_S_CTRL, &control) == 0;
+}
+
+// True when the camera exposes the given V4L2 control. Used to report
+// capabilities at start, so the UI only offers controls that really exist.
+static bool camera_has_control(uint32_t id) {
+  const int fd = open(kVideoDevice, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return false;
+  const bool present = v4l2_control_exists(fd, id);
+  close(fd);
+  return present;
+}
+
+// Returns false when the camera has no torch (flash LED) control.
+static bool set_torch(bool on) {
+  const int fd = open(kVideoDevice, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return false;
+  const bool ok = v4l2_control_exists(fd, V4L2_CID_FLASH_LED_MODE) &&
+                  v4l2_set_control(fd, V4L2_CID_FLASH_LED_MODE,
+                                   on ? V4L2_FLASH_LED_MODE_TORCH : V4L2_FLASH_LED_MODE_NONE);
+  close(fd);
+  return ok;
+}
+
+// Re-runs autofocus. V4L2 drivers cannot focus on a point, so the requested
+// position is ignored. Returns false when the camera has no autofocus control.
+static bool trigger_autofocus() {
+  const int fd = open(kVideoDevice, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return false;
+  const bool ok = v4l2_control_exists(fd, V4L2_CID_FOCUS_AUTO) &&
+                  v4l2_set_control(fd, V4L2_CID_FOCUS_AUTO, 0) &&
+                  v4l2_set_control(fd, V4L2_CID_FOCUS_AUTO, 1);
+  close(fd);
+  return ok;
 }
 
 static void on_method_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
@@ -224,7 +326,17 @@ static void on_method_call(FlMethodChannel*, FlMethodCall* call, gpointer data) 
     FlValue* result = fl_value_new_map();
     fl_value_set_string_take(result,"textureId",fl_value_new_int(self->texture_id));
     fl_value_set_string_take(result,"cameraDirection",fl_value_new_int(1));
-    fl_value_set_string_take(result,"currentTorchState",fl_value_new_int(0));
+    // Report only the controls this camera really has. A missing torch is
+    // reported as "unavailable" (-1), which the Dart side maps to hidden.
+    const bool has_torch = camera_has_control(V4L2_CID_FLASH_LED_MODE);
+    const bool has_autofocus = camera_has_control(V4L2_CID_FOCUS_AUTO);
+    g_atomic_int_set(&self->torch_on, FALSE);
+    fl_value_set_string_take(result,"currentTorchState",fl_value_new_int(has_torch ? 0 : -1));
+    FlValue* capabilities = fl_value_new_map();
+    fl_value_set_string_take(capabilities,"torch",fl_value_new_bool(has_torch));
+    fl_value_set_string_take(capabilities,"zoom",fl_value_new_bool(TRUE));  // Digital zoom.
+    fl_value_set_string_take(capabilities,"focus",fl_value_new_bool(has_autofocus));
+    fl_value_set_string_take(result,"capabilities",capabilities);
     fl_value_set_string_take(result,"numberOfCameras",fl_value_new_int(1));
     FlValue* size=fl_value_new_map(); fl_value_set_string_take(size,"width",fl_value_new_float(1280)); fl_value_set_string_take(size,"height",fl_value_new_float(720));
     fl_value_set_string_take(result,"size",size);
@@ -232,7 +344,45 @@ static void on_method_call(FlMethodChannel*, FlMethodCall* call, gpointer data) 
   } else if (strcmp(method,"stop")==0 || strcmp(method,"pause")==0) { stop_camera(self); fl_method_call_respond_success(call,nullptr,nullptr); }
   else if (strcmp(method,"getSupportedLenses")==0) { fl_method_call_respond_success(call,fl_value_new_list(),nullptr); }
   else if (strcmp(method,"getBestCloseRangeScanningLens")==0) { fl_method_call_respond_success(call,fl_value_new_int(0),nullptr); }
-  else if (strcmp(method,"setScale")==0 || strcmp(method,"resetScale")==0 || strcmp(method,"toggleTorch")==0 || strcmp(method,"setFocus")==0 || strcmp(method,"updateScanWindow")==0) { fl_method_call_respond_success(call,nullptr,nullptr); }
+  else if (strcmp(method, "setScale") == 0) {
+    const double zoom = (args && fl_value_get_type(args) == FL_VALUE_TYPE_FLOAT) ? fl_value_get_float(args) : 0.0;
+    set_zoom(self, zoom);
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (strcmp(method, "resetScale") == 0) {
+    set_zoom(self, 0.0);
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (strcmp(method, "toggleTorch") == 0) {
+    const bool was_on = g_atomic_int_get(&self->torch_on) != 0;
+    if (!set_torch(!was_on)) {
+      fl_method_call_respond_error(call, "unsupported", "This camera has no torch control.", nullptr, nullptr);
+    } else {
+      g_atomic_int_set(&self->torch_on, !was_on);
+      send_event(self, "torchState", fl_value_new_int(was_on ? 0 : 1));
+      fl_method_call_respond_success(call, nullptr, nullptr);
+    }
+  } else if (strcmp(method, "setFocus") == 0) {
+    // Webcams cannot focus on a point. Re-running autofocus is the closest
+    // equivalent, and a camera without autofocus simply keeps its focus.
+    trigger_autofocus();
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (strcmp(method, "updateScanWindow") == 0) {
+    FlValue* rect = (args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP)
+                        ? fl_value_lookup_string(args, "rect") : nullptr;
+    const bool has_window = rect && fl_value_get_type(rect) == FL_VALUE_TYPE_LIST &&
+                            fl_value_get_length(rect) == 4;
+    g_mutex_lock(&self->state_mutex);
+    self->has_window = has_window;
+    if (has_window) {
+      for (int i = 0; i < 4; ++i) {
+        FlValue* value = fl_value_get_list_value(rect, i);
+        self->window[i] = fl_value_get_type(value) == FL_VALUE_TYPE_FLOAT
+                              ? fl_value_get_float(value)
+                              : static_cast<double>(fl_value_get_int(value));
+      }
+    }
+    g_mutex_unlock(&self->state_mutex);
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  }
   else { fl_method_call_respond_not_implemented(call,nullptr); }
 }
 
@@ -240,9 +390,12 @@ static FlMethodErrorResponse* on_event_listen(FlEventChannel*, FlValue*, gpointe
 static FlMethodErrorResponse* on_event_cancel(FlEventChannel*, FlValue*, gpointer) { return nullptr; }
 static FlMethodErrorResponse* on_orientation_listen(FlEventChannel* channel, FlValue*, gpointer) { fl_event_channel_send(channel,fl_value_new_string("PORTRAIT_UP"),nullptr,nullptr); return nullptr; }
 static FlMethodErrorResponse* on_orientation_cancel(FlEventChannel*, FlValue*, gpointer) { return nullptr; }
-static void mobile_scanner_plugin_dispose(GObject* object) { auto* self=MOBILE_SCANNER_PLUGIN(object); stop_camera(self); g_clear_object(&self->methods); g_clear_object(&self->events); g_clear_object(&self->orientation); g_clear_object(&self->textures); G_OBJECT_CLASS(mobile_scanner_plugin_parent_class)->dispose(object); }
+static void mobile_scanner_plugin_dispose(GObject* object) { auto* self=MOBILE_SCANNER_PLUGIN(object); stop_camera(self); g_mutex_clear(&self->state_mutex); g_clear_object(&self->methods); g_clear_object(&self->events); g_clear_object(&self->orientation); g_clear_object(&self->textures); G_OBJECT_CLASS(mobile_scanner_plugin_parent_class)->dispose(object); }
 static void mobile_scanner_plugin_class_init(MobileScannerPluginClass* klass) { G_OBJECT_CLASS(klass)->dispose=mobile_scanner_plugin_dispose; }
-static void mobile_scanner_plugin_init(MobileScannerPlugin*) { gst_init(nullptr,nullptr); }
+static void mobile_scanner_plugin_init(MobileScannerPlugin* self) {
+  gst_init(nullptr, nullptr);
+  g_mutex_init(&self->state_mutex);
+}
 void mobile_scanner_plugin_register_with_registrar(FlPluginRegistrar* registrar) {
   auto* self=MOBILE_SCANNER_PLUGIN(g_object_new(mobile_scanner_plugin_get_type(),nullptr));
   self->textures=FL_TEXTURE_REGISTRAR(g_object_ref(fl_plugin_registrar_get_texture_registrar(registrar)));
